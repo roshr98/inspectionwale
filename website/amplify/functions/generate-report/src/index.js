@@ -159,6 +159,22 @@ function sanitizeFileName(name) {
     .slice(0, 120) || 'image';
 }
 
+// Every report photo is mandatory. CNG plate is only required when the vehicle has CNG.
+// Returns the list of image keys that are empty or were lost (e.g. '[IMAGE_DATA_STRIPPED]').
+function findMissingImages(payload) {
+  const images = payload && typeof payload.images === 'object' && payload.images ? payload.images : {};
+  const cngPresent = String((payload && payload.vehicle && payload.vehicle.cng && payload.vehicle.cng.present) || '').trim();
+  const hasCngFlag = String((payload && payload.flags && payload.flags.has_cng) || '').trim();
+  const vehicleHasNoCng = cngPresent === 'No' || (!cngPresent && hasCngFlag === 'No');
+  const missing = [];
+  for (const key of Object.keys(inspectionPlaceholders.images || {})) {
+    if (key === 'cng_plate' && vehicleHasNoCng) continue;
+    const value = typeof images[key] === 'string' ? images[key].trim() : '';
+    if (!value || value === '[IMAGE_DATA_STRIPPED]' || value.startsWith('__iw_blob__:')) missing.push(key);
+  }
+  return missing;
+}
+
 function stripLargeStrings(value, maxLen = 50_000) {
   if (typeof value === 'string') {
     if (value.startsWith('data:image/')) return '[IMAGE_DATA_STRIPPED]';
@@ -444,6 +460,8 @@ async function handleInspectionApi(event) {
 // Returning large PDFs as base64 will exceed this quickly when many images are embedded.
 // If the generated PDF is larger than this threshold, we skip inline base64 and rely on S3 `reportUrl`.
 const MAX_INLINE_PDF_BYTES = Number(process.env.MAX_INLINE_PDF_BYTES || 3_500_000);
+const LATEST_TS = 'LATEST';
+const INSPECTION_INDEX_PK = 'INSPECTION_INDEX';
 
 // ========== MAIN HANDLER ==========
 exports.handler = async (event) => {
@@ -485,7 +503,24 @@ exports.handler = async (event) => {
 
     const normalizedPayload = mergeInspectionPayloadShape(inspectionPlaceholders, payload);
 
+    // Mandatory photos: block incomplete inspector submissions before a PDF is produced.
+    // Admin regenerations are allowed through (to repair older reports) but get a warning.
+    const missingImages = findMissingImages(normalizedPayload);
+    const callerRole = authCheck.payload && authCheck.payload.role;
+    if (missingImages.length && callerRole !== 'admin') {
+      console.warn('Rejected report: missing images', missingImages);
+      return json(400, {
+        success: false,
+        code: 'MISSING_REQUIRED_IMAGES',
+        message: `Report not generated. Missing required photo(s): ${missingImages.join(', ')}`,
+        missingImages,
+      });
+    }
+
+    const sanitizedPayload = stripLargeStrings(normalizedPayload);
+
     const now = Date.now();
+    const nowIso = new Date().toISOString();
     const reportId = normalizedPayload.inspection && normalizedPayload.inspection.id ? String(normalizedPayload.inspection.id) : `INS-${now}`;
     const registrationNumber = normalizedPayload.vehicle && normalizedPayload.vehicle.registration_number ? String(normalizedPayload.vehicle.registration_number) : 'UNKNOWN';
 
@@ -515,14 +550,48 @@ exports.handler = async (event) => {
 
     if (process.env.INSPECTIONS_TABLE) {
       console.log('Saving record to DynamoDB...');
+      await docClient.send(new UpdateCommand({
+        TableName: process.env.INSPECTIONS_TABLE,
+        Key: { reportId, timestamp: LATEST_TS },
+        UpdateExpression: 'SET #type = :type, #data = :data, registrationNumber = :registrationNumber, inspectorName = :inspectorName, updatedAt = :updatedAt, createdAt = if_not_exists(createdAt, :createdAt) REMOVE deletedAt',
+        ExpressionAttributeNames: {
+          '#type': 'type',
+          '#data': 'data',
+        },
+        ExpressionAttributeValues: {
+          ':type': 'INSPECTION',
+          ':data': sanitizedPayload,
+          ':registrationNumber': registrationNumber,
+          ':inspectorName': normalizedPayload.inspection && normalizedPayload.inspection.inspector_name ? String(normalizedPayload.inspection.inspector_name) : '',
+          ':updatedAt': nowIso,
+          ':createdAt': nowIso,
+        },
+      }));
+
+      await docClient.send(new UpdateCommand({
+        TableName: process.env.INSPECTIONS_TABLE,
+        Key: { reportId: INSPECTION_INDEX_PK, timestamp: LATEST_TS },
+        UpdateExpression: 'SET #type = :type, updatedAt = :updatedAt, inspectionIds = list_append(if_not_exists(inspectionIds, :empty), :ids)',
+        ExpressionAttributeNames: {
+          '#type': 'type',
+        },
+        ExpressionAttributeValues: {
+          ':type': 'INSPECTION_INDEX',
+          ':updatedAt': nowIso,
+          ':empty': [],
+          ':ids': [reportId],
+        },
+      }));
+
       await docClient.send(new PutCommand({
         TableName: process.env.INSPECTIONS_TABLE,
         Item: {
           reportId,
-          timestamp: new Date().toISOString(),
+          timestamp: nowIso,
           registrationNumber,
           inspectorName: normalizedPayload.inspection && normalizedPayload.inspection.inspector_name ? String(normalizedPayload.inspection.inspector_name) : undefined,
           reportUrl,
+          data: sanitizedPayload,
         },
       }));
     }
@@ -551,6 +620,7 @@ exports.handler = async (event) => {
       pdfData: inlinePdfAllowed ? pdfBuffer.toString('base64') : null,
       pdfBytes: pdfBuffer.length,
       inlinePdf: inlinePdfAllowed,
+      ...(missingImages.length ? { warnings: [`Report is missing photo(s): ${missingImages.join(', ')}`], missingImages } : {}),
       ...(normalizedPayload.__debugPdf ? { pdfDebug } : {}),
     });
   } catch (error) {

@@ -126,6 +126,7 @@
       input[data-invalid="true"],
       select[data-invalid="true"],
       textarea[data-invalid="true"] { border-color: #ef4444; background: #fef2f2; }
+      label.required-label::after { content: ' *'; color: #ef4444; font-weight: 800; }
 
       /* =========================
          OFFLINE / SYNC UI
@@ -230,7 +231,7 @@
     <div class="container">
       <div class="hero">
         <h1>Generate Report (Placeholders Schema)</h1>
-        <p>Fill what you know — blanks are allowed. Images can be URLs or captured from phone (auto-compressed).</p>
+        <p>All fields marked <span style="color:#ef4444;font-weight:800;">*</span> are mandatory, including every photo. CNG fields are only needed when CNG Present = Yes. Images can be URLs or captured from phone (auto-compressed).</p>
       </div>
 
       <form id="inspectionForm" novalidate>
@@ -814,28 +815,69 @@
         el.setAttribute('aria-invalid', 'true');
       }
 
+      // Fields filled automatically on submit — never required.
+      const AUTO_DERIVED_FIELDS = new Set(['flags.has_cng', 'flags.has_hypothecation']);
+      // Only required when the vehicle has CNG.
+      const CNG_ONLY_FIELDS = new Set(['vehicle.cng.type', 'vehicle.cng.validity', 'vehicle.cng.endorsed', 'images.cng_plate']);
+
+      function isFieldRequired(name, payload) {
+        if (!name || AUTO_DERIVED_FIELDS.has(name)) return false;
+        if (CNG_ONLY_FIELDS.has(name)) {
+          const cngPresent = payload && payload.vehicle && payload.vehicle.cng ? payload.vehicle.cng.present : '';
+          return cngPresent !== 'No';
+        }
+        return true;
+      }
+
+      function fieldDisplayName(el) {
+        const field = el.closest('.field');
+        const label = field && field.querySelector('label') ? field.querySelector('label').textContent.trim() : el.name;
+        const section = el.closest('.section');
+        const header = section && section.querySelector('.section-header') ? section.querySelector('.section-header').textContent.trim() : '';
+        return header ? `${label} (${header})` : label;
+      }
+
+      function markRequiredLabels(formEl) {
+        const update = () => {
+          const payload = { vehicle: { cng: { present: (formEl.querySelector('[name="vehicle.cng.present"]') || {}).value || '' } } };
+          formEl.querySelectorAll('input[name], select[name], textarea[name]').forEach((el) => {
+            const label = el.closest('.field') && el.closest('.field').querySelector('label');
+            if (label) label.classList.toggle('required-label', isFieldRequired(el.name, payload));
+          });
+        };
+        update();
+        const cngSel = formEl.querySelector('[name="vehicle.cng.present"]');
+        if (cngSel) cngSel.addEventListener('change', update);
+        // Clear the red highlight as soon as the inspector fills a field.
+        const clearIfFilled = (ev) => {
+          const t = ev.target;
+          if (t && t.dataset && t.dataset.invalid === 'true' && String(t.value || '').trim()) {
+            t.dataset.invalid = 'false';
+            t.removeAttribute('aria-invalid');
+          }
+        };
+        formEl.addEventListener('input', clearIfFilled, true);
+        formEl.addEventListener('change', clearIfFilled, true);
+      }
+
       function validatePayloadAndMark(formEl, payload) {
         const errors = [];
 
-        const required = [
-          { name: 'inspection.id', label: 'Inspection ID' },
-          { name: 'inspection.date', label: 'Inspection Date' },
-          { name: 'inspection.location', label: 'Inspection Location' },
-          { name: 'inspection.inspector_name', label: 'Inspector Name' },
-          { name: 'vehicle.registration_number', label: 'Vehicle Registration Number' },
-          { name: 'vehicle.make_model', label: 'Make + Model' }
-        ];
-
+        // ALL fields are mandatory (see isFieldRequired for the few exceptions).
         let firstInvalidEl = null;
-        for (const req of required) {
-          const v = req.name.split('.').reduce((acc, k) => (acc && acc[k] !== undefined ? acc[k] : undefined), payload);
-          const ok = typeof v === 'string' && v.trim().length > 0;
-          if (!ok) {
-            errors.push(`${req.label} is required.`);
-            const el = formEl.querySelector(`[name="${req.name}"]`);
-            markInvalid(el);
-            if (!firstInvalidEl) firstInvalidEl = el;
-          }
+        const missing = [];
+        for (const el of formEl.querySelectorAll('input[name], select[name], textarea[name]')) {
+          if (!isFieldRequired(el.name, payload)) continue;
+          const v = el.name.split('.').reduce((acc, k) => (acc && acc[k] !== undefined ? acc[k] : undefined), payload);
+          if (typeof v === 'string' && v.trim().length > 0) continue;
+          missing.push(fieldDisplayName(el));
+          markInvalid(el);
+          if (!firstInvalidEl) firstInvalidEl = el;
+        }
+        if (missing.length) {
+          const shown = missing.slice(0, 6).join(', ');
+          const more = missing.length > 6 ? ` and ${missing.length - 6} more` : '';
+          errors.push(`${missing.length} required field(s) missing: ${shown}${more}. Missing fields are highlighted in red.`);
         }
 
         // Validate ratings (1-5)
@@ -1059,7 +1101,7 @@
 
           const help = document.createElement('div');
           help.className = 'img-help';
-          help.textContent = 'Optional: paste an image URL, or attach a photo.';
+          help.textContent = 'Required: attach a photo (Camera/Gallery) or paste an image URL.';
 
           actions.appendChild(cameraBtn);
           actions.appendChild(galleryBtn);
@@ -1114,6 +1156,7 @@
 
         enhanceImageFields();
         wireRatingStars();
+        markRequiredLabels(document.getElementById('inspectionForm'));
       });
 
       function wireRatingStars() {
@@ -1169,7 +1212,8 @@
           payload.flags.has_cng = payload.vehicle && payload.vehicle.cng && payload.vehicle.cng.present === 'Yes' ? 'Yes' : 'No';
         }
         if (!payload.flags.has_hypothecation) {
-          payload.flags.has_hypothecation = payload.vehicle && payload.vehicle.hypothecation ? 'Yes' : 'No';
+          const hyp = payload.vehicle && payload.vehicle.hypothecation ? String(payload.vehicle.hypothecation).trim() : '';
+          payload.flags.has_hypothecation = hyp && !/^(no|none|nil|na|n\/a|-)$/i.test(hyp) ? 'Yes' : 'No';
         }
 
         // Basic validations (keep template read-only; adjust inputs here)
