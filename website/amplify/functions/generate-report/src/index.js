@@ -159,6 +159,22 @@ function sanitizeFileName(name) {
     .slice(0, 120) || 'image';
 }
 
+// Every report photo is mandatory. CNG plate is only required when the vehicle has CNG.
+// Returns the list of image keys that are empty or were lost (e.g. '[IMAGE_DATA_STRIPPED]').
+function findMissingImages(payload) {
+  const images = payload && typeof payload.images === 'object' && payload.images ? payload.images : {};
+  const cngPresent = String((payload && payload.vehicle && payload.vehicle.cng && payload.vehicle.cng.present) || '').trim();
+  const hasCngFlag = String((payload && payload.flags && payload.flags.has_cng) || '').trim();
+  const vehicleHasNoCng = cngPresent === 'No' || (!cngPresent && hasCngFlag === 'No');
+  const missing = [];
+  for (const key of Object.keys(inspectionPlaceholders.images || {})) {
+    if (key === 'cng_plate' && vehicleHasNoCng) continue;
+    const value = typeof images[key] === 'string' ? images[key].trim() : '';
+    if (!value || value === '[IMAGE_DATA_STRIPPED]' || value.startsWith('__iw_blob__:')) missing.push(key);
+  }
+  return missing;
+}
+
 function stripLargeStrings(value, maxLen = 50_000) {
   if (typeof value === 'string') {
     if (value.startsWith('data:image/')) return '[IMAGE_DATA_STRIPPED]';
@@ -486,6 +502,21 @@ exports.handler = async (event) => {
     }
 
     const normalizedPayload = mergeInspectionPayloadShape(inspectionPlaceholders, payload);
+
+    // Mandatory photos: block incomplete inspector submissions before a PDF is produced.
+    // Admin regenerations are allowed through (to repair older reports) but get a warning.
+    const missingImages = findMissingImages(normalizedPayload);
+    const callerRole = authCheck.payload && authCheck.payload.role;
+    if (missingImages.length && callerRole !== 'admin') {
+      console.warn('Rejected report: missing images', missingImages);
+      return json(400, {
+        success: false,
+        code: 'MISSING_REQUIRED_IMAGES',
+        message: `Report not generated. Missing required photo(s): ${missingImages.join(', ')}`,
+        missingImages,
+      });
+    }
+
     const sanitizedPayload = stripLargeStrings(normalizedPayload);
 
     const now = Date.now();
@@ -589,6 +620,7 @@ exports.handler = async (event) => {
       pdfData: inlinePdfAllowed ? pdfBuffer.toString('base64') : null,
       pdfBytes: pdfBuffer.length,
       inlinePdf: inlinePdfAllowed,
+      ...(missingImages.length ? { warnings: [`Report is missing photo(s): ${missingImages.join(', ')}`], missingImages } : {}),
       ...(normalizedPayload.__debugPdf ? { pdfDebug } : {}),
     });
   } catch (error) {
