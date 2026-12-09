@@ -444,6 +444,8 @@ async function handleInspectionApi(event) {
 // Returning large PDFs as base64 will exceed this quickly when many images are embedded.
 // If the generated PDF is larger than this threshold, we skip inline base64 and rely on S3 `reportUrl`.
 const MAX_INLINE_PDF_BYTES = Number(process.env.MAX_INLINE_PDF_BYTES || 3_500_000);
+const LATEST_TS = 'LATEST';
+const INSPECTION_INDEX_PK = 'INSPECTION_INDEX';
 
 // ========== MAIN HANDLER ==========
 exports.handler = async (event) => {
@@ -484,8 +486,10 @@ exports.handler = async (event) => {
     }
 
     const normalizedPayload = mergeInspectionPayloadShape(inspectionPlaceholders, payload);
+    const sanitizedPayload = stripLargeStrings(normalizedPayload);
 
     const now = Date.now();
+    const nowIso = new Date().toISOString();
     const reportId = normalizedPayload.inspection && normalizedPayload.inspection.id ? String(normalizedPayload.inspection.id) : `INS-${now}`;
     const registrationNumber = normalizedPayload.vehicle && normalizedPayload.vehicle.registration_number ? String(normalizedPayload.vehicle.registration_number) : 'UNKNOWN';
 
@@ -515,14 +519,48 @@ exports.handler = async (event) => {
 
     if (process.env.INSPECTIONS_TABLE) {
       console.log('Saving record to DynamoDB...');
+      await docClient.send(new UpdateCommand({
+        TableName: process.env.INSPECTIONS_TABLE,
+        Key: { reportId, timestamp: LATEST_TS },
+        UpdateExpression: 'SET #type = :type, #data = :data, registrationNumber = :registrationNumber, inspectorName = :inspectorName, updatedAt = :updatedAt, createdAt = if_not_exists(createdAt, :createdAt) REMOVE deletedAt',
+        ExpressionAttributeNames: {
+          '#type': 'type',
+          '#data': 'data',
+        },
+        ExpressionAttributeValues: {
+          ':type': 'INSPECTION',
+          ':data': sanitizedPayload,
+          ':registrationNumber': registrationNumber,
+          ':inspectorName': normalizedPayload.inspection && normalizedPayload.inspection.inspector_name ? String(normalizedPayload.inspection.inspector_name) : '',
+          ':updatedAt': nowIso,
+          ':createdAt': nowIso,
+        },
+      }));
+
+      await docClient.send(new UpdateCommand({
+        TableName: process.env.INSPECTIONS_TABLE,
+        Key: { reportId: INSPECTION_INDEX_PK, timestamp: LATEST_TS },
+        UpdateExpression: 'SET #type = :type, updatedAt = :updatedAt, inspectionIds = list_append(if_not_exists(inspectionIds, :empty), :ids)',
+        ExpressionAttributeNames: {
+          '#type': 'type',
+        },
+        ExpressionAttributeValues: {
+          ':type': 'INSPECTION_INDEX',
+          ':updatedAt': nowIso,
+          ':empty': [],
+          ':ids': [reportId],
+        },
+      }));
+
       await docClient.send(new PutCommand({
         TableName: process.env.INSPECTIONS_TABLE,
         Item: {
           reportId,
-          timestamp: new Date().toISOString(),
+          timestamp: nowIso,
           registrationNumber,
           inspectorName: normalizedPayload.inspection && normalizedPayload.inspection.inspector_name ? String(normalizedPayload.inspection.inspector_name) : undefined,
           reportUrl,
+          data: sanitizedPayload,
         },
       }));
     }
